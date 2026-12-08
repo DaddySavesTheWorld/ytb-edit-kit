@@ -1,17 +1,67 @@
 # Edit kit: build engine. Resolves <video>/shots.py against the voice's word timings and writes one HyperFrames
 # composition per section + project/index.html, in the creator's look (brand/design.json, see theme.py).
-# usage: python tools/edit_kit/build.py <video folder>
-#   then: cd <video>/project && npx hyperframes check && npx hyperframes render . -o ../renders/<name>_v01.mp4
+# usage: python tools/edit_kit/build.py <video folder> --trust-shots [--download-fonts]
+#   then: use tools/edit_kit/hyperframes.py with the project's installed, locked dependencies
 # Kinds and options: tools/edit_kit/KINDS.md
-import html as H, json, pathlib, re, subprocess, sys, importlib, math
-KIT = pathlib.Path(__file__).parent; sys.path.insert(0, str(KIT))
-V = pathlib.Path(sys.argv[1]).resolve(); P = V / "project"
+import argparse
+import html as H, json, pathlib, re, sys, importlib.util, math
+KIT = pathlib.Path(__file__).resolve().parent; sys.path.insert(0, str(KIT))
+from safety import (SafetyError, asset_path, asset_url, atomic_copy, atomic_write, ensure_dir,
+                    identifier, number, safe_path, safe_root, safe_style, validate_data, validate_fragment)
+from hyperframes import gsap_script_path
+from urllib.parse import unquote
+
+parser = argparse.ArgumentParser(description="Build a local HyperFrames project from reviewed Python shots.")
+parser.add_argument("video", help="Video folder containing shots.py and audio/")
+parser.add_argument("--trust-shots", action="store_true", help="Allow this reviewed shots.py to execute with your user permissions (not a sandbox)")
+parser.add_argument("--download-fonts", action="store_true", help="Download validated Google Fonts into this project; default uses installed fonts")
+args = parser.parse_args()
+if not args.trust_shots:
+    parser.error("Review shots.py first, then pass --trust-shots to authorize its Python execution.")
+V = safe_root(args.video); P = safe_path(V, "project")
 ROOT = KIT.parent.parent
-sys.path.insert(0, str(V))
-S = importlib.import_module("shots"); sys.modules["shots"] = S
-SHOTS = S.SHOTS
-from theme import Theme
+
+def load_file(name, path):
+    if not path.is_file():
+        raise SafetyError(f"Missing regular Python module: {path}")
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+def checked_files(root):
+    root = safe_root(root)
+    if not root.exists():
+        return []
+    files = []
+    for item in root.rglob("*"):
+        safe_path(root, item)
+        if item.is_file():
+            files.append(item)
+        elif not item.is_dir():
+            raise SafetyError(f"Unsupported filesystem entry: {item}")
+    return files
+
+# Validate data/output trees before any project Python executes or files change.
+for folder in (V / "assets", V / "audio", P / "assets", P / "compositions", ROOT / "sfx"):
+    checked_files(folder)
+for name in ("package.json", "package-lock.json", "hyperframes.json", "index.html"):
+    safe_path(V, P / name)
+Theme = load_file("_edit_kit_theme", safe_path(KIT, "theme.py")).Theme
 TH = Theme(ROOT)
+S = load_file("_edit_kit_shots", safe_path(V, "shots.py")); sys.modules["shots"] = S
+for name in ("SHOTS", "REPOS", "SKILLS", "KEEP", "LOADS", "HUBLABEL", "HUBXY", "SECTIONS", "VOICE", "GIFS", "LIVE", "YT_HYPE", "YT_TUTS", "FILES", "ROAD"):
+    if hasattr(S, name):
+        validate_data(getattr(S, name), name)
+SHOTS = S.SHOTS
+if type(SHOTS) is not list or not SHOTS or any(type(s) is not dict for s in SHOTS):
+    raise SafetyError("SHOTS must be a nonempty list of dictionaries.")
+for shot in SHOTS:
+    for field in ("size", "size_old", "size_new", "h", "w", "scroll", "mstart", "mark_line", "n", "top"):
+        if field in shot:
+            number(shot[field], field)
+    if "vstyle" in shot:
+        safe_style(shot["vstyle"])
 if not TH.found:
     print("No brand/design.json yet: editing in the kit's neutral default look.\n"
           "For your own colours, fonts and rules, say: build my design system (about 10 minutes).", file=sys.stderr)
@@ -20,12 +70,31 @@ SKILLS = getattr(S, "SKILLS", []); KEEP = getattr(S, "KEEP", []); LOADS = getatt
 HUBLABEL = getattr(S, "HUBLABEL", "")
 # map positions: given in the shots file, else spread evenly on a ring around the center
 HUBXY = getattr(S, "HUBXY", None) or [(round(960 + 560 * math.sin(2 * math.pi * q / max(len(REPOS), 1))), round(540 - 360 * math.cos(2 * math.pi * q / max(len(REPOS), 1)))) for q in range(len(REPOS))]
-from kinds import KIT_CSS, NEW
+for point in HUBXY:
+    if len(point) != 2:
+        raise SafetyError("HUBXY entries must have two coordinates.")
+    for coordinate in point:
+        number(coordinate, "HUBXY coordinate")
+_kinds = load_file("_edit_kit_kinds", safe_path(KIT, "kinds.py"))
+KIT_CSS, NEW = _kinds.KIT_CSS, _kinds.NEW
 NUM = {"one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6", "seven": "7", "ten": "10", "twenty": "20", "thirty": "30"}
 norm = lambda x: NUM.get(re.sub(r"[^a-z0-9]", "", x.lower()), re.sub(r"[^a-z0-9]", "", x.lower()))
-WF = V / "audio" / ("words_tight.json" if (V / "audio" / "words_tight.json").exists() else "words.json")
-VOICE = getattr(S, "VOICE", "voice_tight.wav" if (V / "audio" / "voice_tight.wav").exists() else "voice.mp3")
-words = [w for s in json.loads(WF.read_text(encoding="utf8")) for w in s["words"]]
+WF = safe_path(V, "audio", "words_tight.json" if (V / "audio" / "words_tight.json").exists() else "words.json")
+VOICE = asset_path(getattr(S, "VOICE", "voice_tight.wav" if (V / "audio" / "voice_tight.wav").exists() else "voice.mp3"))
+voice_source = safe_path(V, "audio", VOICE)
+if not voice_source.is_file():
+    raise SafetyError(f"Voiceover file not found: {voice_source}")
+word_data = json.loads(WF.read_text(encoding="utf8")); validate_data(word_data, "Word timings")
+words = [w for s in word_data for w in s["words"]]
+if not words:
+    raise SafetyError("Word timings must contain at least one word.")
+previous_start = -1
+for word in words:
+    if type(word.get("w")) is not str:
+        raise SafetyError("Each word must be text.")
+    if number(word["s"], "Word start") < max(0, previous_start) or number(word["e"], "Word end") < word["s"]:
+        raise SafetyError("Word timestamps must be nonnegative and ordered.")
+    previous_start = word["s"]
 toks = [norm(w["w"]) for w in words]
 
 def find(ph, start=0):
@@ -45,6 +114,8 @@ VOICE_END = words[-1]["e"]
 for a, b in zip(SHOTS, SHOTS[1:] + [None]):
     a["e"] = b["t"] if b else VOICE_END + 1.2
     a["w"] = words[a["i"]:(b["i"] if b else len(words))]
+    if a["e"] <= a["t"]:
+        raise SafetyError("Shot durations must be positive.")
 # big words never wait on an empty screen: a words shot starts on its first displayed word, the previous shot holds until then
 for a, b in zip(SHOTS, SHOTS[1:]):
     if b["kind"] == "words":
@@ -56,6 +127,9 @@ else:
     SECTIONS, _last = [], -99
     for x in SHOTS:
         if x["t"] - _last >= 60: SECTIONS.append((x["at"], f"part{len(SECTIONS) + 1}")); _last = x["t"]
+section_names = [identifier(name, "Section name") for _, name in SECTIONS]
+if len(section_names) != len(set(section_names)):
+    raise SafetyError("Section names must be unique.")
 # sections are found in order (the phrase "the first repo" also appears earlier, in "before we touch the first repo")
 SEC_T, sp = [], 0
 for p, _ in SECTIONS:
@@ -324,13 +398,13 @@ def sketch_ui(ui, s, I):
     raise SystemExit("unknown sketch " + ui)
 
 def vid(i, src, t0, start, dur, mstart=0.0, extra=""):
-    return f'<video id="{i}" class="clip" src="assets/{src}" muted playsinline data-start="{start - t0:.3f}" data-duration="{dur:.3f}" data-media-start="{mstart:.2f}" data-track-index="2"{extra}></video>'
+    return f'<video id="{i}" class="clip" src="{asset_url(src)}" muted playsinline data-start="{start - t0:.3f}" data-duration="{dur:.3f}" data-media-start="{mstart:.2f}" data-track-index="2"{extra}></video>'
 
 LIVE = getattr(S, "LIVE", None)   # optional live clip used by "screen live=True", "mocksite", "ref3d"
 
 def build(s, k, t0):
     """returns (html, js) for one shot; times inside js are relative to the section start t0."""
-    t, e = s["t"], s["e"]; d = e - t; R = lambda x: round(x - t0, 3); I = lambda n: f"s{k}{n}"; js = []; kind = s["kind"]
+    t, e = s["t"], s["e"]; d = e - t; R = lambda x: round(x - t0, 3); I = lambda n: f"s{k}{identifier(n, 'Shot element', allow_empty=True)}"; js = []; kind = s["kind"]
     clean = lambda w: norm(w)
     def W(word, fallback, nth=0):
         hits = [w["s"] for w in s["w"] if clean(w["w"]) == clean(word)] if word else []
@@ -341,9 +415,9 @@ def build(s, k, t0):
     if s.get("sfx"): fx(t, s["sfx"])
     h = ""
     if kind == "screen":
-        n = s.get("n", ""); lab = H.escape(s["label"]) + (f"<b>{n}/{TOT}</b>" if n else "")
+        n = s.get("n", ""); lab = H.escape(s["label"]) + (f"<b>{H.escape(str(n))}/{TOT}</b>" if n else "")
         if s.get("still"):
-            inner = f'<img id="{I("im")}" src="assets/{s["src"]}" alt="" style="object-position:50% 0%" />'
+            inner = f'<img id="{I("im")}" src="{asset_url(s["src"])}" alt="" style="object-position:50% 0%" />'
             js.append(f'tl.fromTo("#{I("im")}",{{scale:1}},{{scale:1.06,duration:{d:.2f},ease:"none"}},{P(t)});')
         else:
             inner = vid(I("v"), s["src"], t0, t, d, s.get("mstart", 0), f' style="{s["vstyle"]}"' if s.get("vstyle") else "")
@@ -419,14 +493,14 @@ def build(s, k, t0):
     elif kind == "rec":
         # placeholder for a recording that isn't made yet
         h = (f'<div class="plate"></div><div class="card" id="{I("c")}"><div class="bar"><i></i><i></i><i></i><span class="lb">{H.escape(s["label"])}</span></div>'
-             f'<div class="content recslot"><div class="rdot" id="{I("dot")}"></div><div class="rt">RECORDING {s["no"]}</div><div class="rw">{H.escape(s["what"])}</div>'
+             f'<div class="content recslot"><div class="rdot" id="{I("dot")}"></div><div class="rt">RECORDING {H.escape(str(s["no"]))}</div><div class="rw">{H.escape(s["what"])}</div>'
              f'<div class="rl">your clip goes here · {d:.1f} s</div></div></div>')
         js.append(f'tl.fromTo("#{I("c")}",{{y:50,opacity:0}},{{y:0,opacity:1,duration:.35,ease:"expo.out"}},{P(t)});tl.fromTo("#{I("c")}",{{scale:.88}},{{scale:.92,duration:{d:.2f},ease:"none"}},{P(t)});')
         js.append(f'tl.fromTo("#{I("dot")}",{{opacity:1}},{{opacity:.25,duration:.6,yoyo:true,repeat:{max(int(d / .6) - 1, 1)},ease:"sine.inOut"}},{P(t)});')
     elif kind == "chips":
         big = s.get("big"); body = ""
         for q, (txt, col, cue) in enumerate(s["items"]):
-            body += f'<div class="chip2 {col}{" big" if big else ""}" id="{I(f"c{q}")}"><i></i>{H.escape(txt)}</div>'
+            body += f'<div class="chip2 {H.escape(col)}{" big" if big else ""}" id="{I(f"c{q}")}"><i></i>{H.escape(txt)}</div>'
             at = t + .1 if q == 0 else W(cue, t + .2 + q * .6); js.append(f'tl.fromTo("#{I(f"c{q}")}",{{opacity:0,y:30,scale:.9}},{{opacity:1,y:0,scale:1,duration:.32,ease:"back.out(1.7)"}},{P(at - .05)});')
             if q: fx(at, "pop")
         h = f'<div class="chipcol">{body}</div>'
@@ -453,7 +527,7 @@ def build(s, k, t0):
             js.append(f'document.querySelectorAll("#{I("pt")} .ch").forEach((n,q)=>tl.set(n,{{opacity:1}},{R(at):.3f}+q*{step:.3f}));')
         chips = ""
         for q, (txt, col, cue) in enumerate(s.get("chips", [])):
-            chips += f'<div class="chip2 {col}" id="{I(f"c{q}")}"><i></i>{H.escape(txt)}</div>'
+            chips += f'<div class="chip2 {H.escape(col)}" id="{I(f"c{q}")}"><i></i>{H.escape(txt)}</div>'
             at = W(cue, t + .6 + q * .8); js.append(f'gsap.set("#{I(f"c{q}")}",{{opacity:0}});tl.fromTo("#{I(f"c{q}")}",{{opacity:0,y:24,scale:.9}},{{opacity:1,y:0,scale:1,duration:.3,ease:"back.out(1.7)"}},{P(at - .05)});'); fx(at, "pop")
         if chips: h += f'<div class="skchips">{chips}</div>'
     elif kind == "words":
@@ -485,7 +559,7 @@ def build(s, k, t0):
                 js.append(f'tl.fromTo("#{lid} i",{{scaleX:0}},{{scaleX:1,duration:.25,ease:"power2.out",stagger:.12}},{P(at)});')
                 body += f'<div class="wall" id="{lid}">{bars}</div>'
             else:
-                body += f'<div class="tl {typ}" id="{lid}">{H.escape(text)}</div>'
+                body += f'<div class="tl {H.escape(typ)}" id="{lid}">{H.escape(text)}</div>'
                 if at > t + .25: js.append(f'gsap.set("#{lid}",{{opacity:0}});tl.fromTo("#{lid}",{{opacity:0,y:14}},{{opacity:1,y:0,duration:.25,ease:"power2.out"}},{P(at)});')
                 last = at + .3
             if s.get("mark_line") == q:
@@ -494,7 +568,7 @@ def build(s, k, t0):
         js.append(f'tl.fromTo("#{I("c")}",{{y:50,opacity:0}},{{y:0,opacity:1,duration:.35,ease:"expo.out"}},{P(t)});')
     elif kind == "card":
         no, nm, sub = REPOS[s["n"]]
-        h = f'<div class="tcard"><div class="no" id="{I("a")}">{no} / {TOT}</div><div class="nm" id="{I("b")}">{H.escape(nm)}</div><div class="sb" id="{I("c")}">{H.escape(sub)}</div></div>'
+        h = f'<div class="tcard"><div class="no" id="{I("a")}">{H.escape(str(no))} / {TOT}</div><div class="nm" id="{I("b")}">{H.escape(nm)}</div><div class="sb" id="{I("c")}">{H.escape(sub)}</div></div>'
         js.append(f'tl.fromTo(["#{I("a")}","#{I("b")}","#{I("c")}"],{{opacity:0,y:40}},{{opacity:1,y:0,duration:.4,ease:"expo.out",stagger:.12}},{P(t)});')
     elif kind == "hub":
         mode = s["mode"]; pills = ""
@@ -502,7 +576,7 @@ def build(s, k, t0):
             on = mode == "all" or mode == q + 1
             # names stay blurred until their section, so viewers stay to see all seven (static blur, revealed with a pop)
             hid = mode in ("intro", "tease") or s.get("keep_blur") or (isinstance(mode, int) and q + 1 >= mode)
-            pills += f'<div class="pill{" on" if on else ""}{" bl" if hid else ""}" id="{I(f"p{q}")}" style="left:{x}px;top:{y}px"><em>{no}</em><b id="{I(f"pb{q}")}">{H.escape(nm)}</b></div>'
+            pills += f'<div class="pill{" on" if on else ""}{" bl" if hid else ""}" id="{I(f"p{q}")}" style="left:{x}px;top:{y}px"><em>{H.escape(str(no))}</em><b id="{I(f"pb{q}")}">{H.escape(nm)}</b></div>'
         if isinstance(mode, int) and not s.get("keep_blur"):
             # unblur the name in place (no class swap, no cut), the pill lights up gold
             rv = W(s["reveal_at"], t + .55) if s.get("reveal_at") else t + .55; pq = I(f"p{mode - 1}"); bq = I(f"pb{mode - 1}")
@@ -510,7 +584,7 @@ def build(s, k, t0):
                       f'tl.to("#{pq}",{{borderColor:"#F2C200",boxShadow:"0 0 50px rgba(242,194,0,.35)",duration:.5}},{P(rv)});tl.to("#{pq} em",{{color:"#B98500",duration:.5}},{P(rv)});')
             fx(rv, "ding_sparkle")
         lines = "".join(f'<line x1="960" y1="540" x2="{x}" y2="{y}" stroke="#2c2e35" stroke-width="3"/>' for x, y in HUBXY)
-        h = f'<div class="hubcam" id="{I("cam")}"><svg class="hline">{lines}</svg><div class="hubc" id="{I("c")}"><b>{len(REPOS)}</b><span>{HUBLABEL}</span></div>{pills}</div>'
+        h = f'<div class="hubcam" id="{I("cam")}"><svg class="hline">{lines}</svg><div class="hubc" id="{I("c")}"><b>{len(REPOS)}</b><span>{H.escape(HUBLABEL)}</span></div>{pills}</div>'
         if mode == "tease":
             js.append(f'tl.fromTo("#{I("cam")} .pill",{{opacity:0,scale:.7}},{{opacity:1,scale:1,duration:.3,ease:"back.out(1.6)",stagger:.06}},{P(t)});')
             js.append(f'tl.fromTo("#{I("cam")}",{{scale:1.12,rotation:-2}},{{scale:1,rotation:0,duration:{d:.2f},ease:"power2.out"}},{P(t)});')
@@ -546,7 +620,7 @@ def build(s, k, t0):
         items = s["items"]; seg = d / len(items)
         for q, src in enumerate(items):
             a = t + q * seg
-            inner = vid(I(f"v{q}"), src, t0, a, seg) if src.endswith(".mp4") else f'<img src="assets/{src}" alt="" />'
+            inner = vid(I(f"v{q}"), src, t0, a, seg) if src.endswith(".mp4") else f'<img src="{asset_url(src)}" alt="" />'
             h += f'<div class="imgbox" id="{I(f"f{q}")}" style="left:260px;top:120px;width:1400px;height:840px">{inner}</div>'
             js.append(f'gsap.set("#{I(f"f{q}")}",{{opacity:0}});tl.fromTo("#{I(f"f{q}")}",{{opacity:0,scale:.96}},{{opacity:1,scale:1,duration:.3,ease:"expo.out"}},{P(a)});tl.set("#{I(f"f{q}")}",{{opacity:0}},{P(a + seg)});')
             if q: fx(a, "pop")
@@ -563,27 +637,30 @@ def build(s, k, t0):
         raise SystemExit("unknown kind " + kind)
     # the shot wrapper is untimed (a timed wrapper around a timed <video> breaks frame extraction): show/hide it on the timeline
     js.insert(0, f'gsap.set("#{I("")}",{{opacity:0}});tl.set("#{I("")}",{{opacity:1}},{R(t):.3f});tl.set("#{I("")}",{{opacity:0}},{R(e):.3f});')
-    return f'<div id="{I("")}" class="shot">{h}</div>', js
+    fragment = validate_fragment(f'<div id="{I("")}" class="shot">{h}</div>')
+    for source in re.findall(r'\bsrc="assets/([^"]+)"', fragment):
+        source_file = safe_path(V, "assets", asset_path(unquote(source)))
+        if not source_file.is_file():
+            raise SafetyError(f"Referenced media file not found: {source_file}")
+    return fragment, js
 
 import os
 ONLY = os.environ.get("ONLY")  # e.g. ONLY=hook renders just that section, voice and sfx included
 if ONLY:
     keep = [n for _, n in SECTIONS].index(ONLY); SEC_T[keep + 1] = SEC_T[keep + 1]  # boundaries unchanged
-(P / "compositions").mkdir(parents=True, exist_ok=True)
-import shutil as _sh
-for f in ("hyperframes.json", "package.json"):
-    if not (P / f).exists(): _sh.copy(KIT / "project_template" / f, P / f)
-for f in ((V / "assets").rglob("*") if (V / "assets").exists() else []):
-    if f.is_file():
-        dst = P / "assets" / f.relative_to(V / "assets")
-        if not dst.exists() or dst.stat().st_mtime < f.stat().st_mtime: dst.parent.mkdir(parents=True, exist_ok=True); _sh.copy2(f, dst)
-(P / "assets").mkdir(parents=True, exist_ok=True)
-_sh.copy2(V / "audio" / VOICE, P / "assets" / VOICE)
-hosts = []
+from safety import MEDIA_EXTENSIONS
+copies = []
+for source in checked_files(V / "assets"):
+    if source.suffix.lower() in MEDIA_EXTENSIONS:
+        relative = asset_path(source.relative_to(V / "assets").as_posix())
+        copies.append((V, source, P / "assets" / relative))
+copies.append((V, voice_source, P / "assets" / VOICE))
+hosts, documents, rendered_shots = [], [], []
 for si, (ph, name) in enumerate(SECTIONS):
     t0, t1 = SEC_T[si], SEC_T[si + 1]
     if ONLY and name != ONLY: continue
     items = [(k, s) for k, s in enumerate(SHOTS) if t0 - .01 <= s["t"] < t1 - .01]
+    rendered_shots.extend(items)
     html_, js = [], []
     for k, s in items:
         b, j = build(s, k, t0); html_.append(b); js += j
@@ -603,17 +680,19 @@ for si, (ph, name) in enumerate(SECTIONS):
 </div>
 </template>
 '''
-    (P / "compositions" / f"{name}.html").write_text(TH.apply(doc), encoding="utf8")
+    documents.append((safe_path(V, P / "compositions" / f"{name}.html"), TH.apply(doc)))
     hosts.append((name, round(t0, 3), round(t1 - t0, 3)))
 
 VOL = {"whoosh": ("whoosh", .14, .4), "pop": ("pop", .1, .3), "typing_short": ("typing", .07, .8), "ding_sparkle": ("ding", .1, .7),
        "click_toggle": ("click", .14, .3), "error_buzz": ("error", .08, .8), "bass_hit": ("hit", .09, .5),
        "record_scratch": ("scratch", .1, .6), "vine_boom": ("boom", .09, .9), "impact_boom": ("boom", .09, .9)}
 ALIAS = {"click": "click_toggle", "ding": "ding_sparkle", "typing": "typing_short"}
-(P / "assets" / "sfx").mkdir(parents=True, exist_ok=True); HAVE = {}
+HAVE = {}
 for key, (nm, _, _) in VOL.items():
     hit = next(iter(sorted((ROOT / "sfx").glob(nm + ".*"))), None) if (ROOT / "sfx").exists() else None
-    if hit and hit.suffix.lower() in (".wav", ".mp3", ".ogg", ".m4a"): _sh.copy2(hit, P / "assets" / "sfx" / hit.name); HAVE[key] = hit.name
+    if hit and hit.suffix.lower() in (".wav", ".mp3", ".ogg", ".m4a"):
+        asset_path(hit.name)
+        copies.append((ROOT, safe_path(ROOT, hit), P / "assets" / "sfx" / hit.name)); HAVE[key] = hit.name
 SFX = [(a, ALIAS.get(n, n)) for a, n in SFX]
 miss = sorted({n for _, n in SFX if n not in HAVE})
 if not HAVE: print("  ! sfx/ has no sound files: this edit will have no sound effects (see sfx/README.md)")
@@ -625,13 +704,32 @@ END = SEC_T[-1]
 if ONLY:
     a_, b_ = SEC_T[[n for _, n in SECTIONS].index(ONLY)], SEC_T[[n for _, n in SECTIONS].index(ONLY) + 1]
     hosts = [(n, 0.0, d) for n, a, d in hosts]; sfx = [(x - a_, f, v, d) for x, f, v, d in sfx if a_ <= x < b_]; END = b_ - a_
+
+# Finish validating all outputs before copying or replacing any project files.
+for target in [p for p, _ in documents] + [P / "index.html", V / "shot_times.json"] + [dest for _, _, dest in copies]:
+    target = safe_path(V, target)
+    if target.exists() and not target.is_file():
+        raise SafetyError(f"Expected a regular output file: {target}")
+for filename in ("hyperframes.json", "package.json", "package-lock.json"):
+    target = safe_path(V, P / filename)
+    if target.exists() and not target.is_file():
+        raise SafetyError(f"Expected a regular project manifest: {target}")
+    if not target.exists():
+        atomic_copy(KIT, KIT / "project_template" / filename, V, target)
+gsap_source = gsap_script_path(P)
+copies.append((P, gsap_source, safe_path(V, P / "assets" / "vendor" / "gsap.min.js")))
+for source_root, source, target in copies:
+    atomic_copy(source_root, source, V, target)
+font_css = TH.font_css(P, download=args.download_fonts)
+if not args.download_fonts:
+    print("Fonts: using installed fonts/browser fallback. Pass --download-fonts for validated Google Fonts downloads.", file=sys.stderr)
 root = f'''<!doctype html>
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=1920, height=1080" />
-    <script src="https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js"></script>
-    {TH.font_css(P)}
+    <script src="assets/vendor/gsap.min.js"></script>
+    {font_css}
     <style>
       * {{ margin: 0; padding: 0; box-sizing: border-box; }}
       html, body {{ margin: 0; width: 1920px; height: 1080px; overflow: hidden; background: #F5F4EE; }}
@@ -640,8 +738,8 @@ root = f'''<!doctype html>
   <body>
     <div id="main" data-composition-id="main" data-start="0" data-duration="{END:.3f}" data-width="1920" data-height="1080">
 ''' + "\n".join(f'      <div id="{n}-host" class="clip" data-composition-src="compositions/{n}.html" data-composition-id="{n}" data-start="{a}" data-duration="{d}" data-track-index="1" data-track-kind="graphics"></div>' for n, a, d in hosts) + f'''
-      <audio id="vo" class="clip" src="assets/{VOICE}" data-start="0" data-duration="{(END if ONLY else VOICE_END + .3):.3f}" data-media-start="{(a_ if ONLY else 0):.3f}" data-track-index="20" data-volume="1"></audio>
-''' + "\n".join(f'      <audio id="sfx{q}" class="clip" src="assets/sfx/{f}" data-start="{a:.3f}" data-duration="{d}" data-track-index="21" data-volume="{v}" data-fade-out="0.05"></audio>' for q, (a, f, v, d) in enumerate(sfx)) + '''
+      <audio id="vo" class="clip" src="{asset_url(VOICE)}" data-start="0" data-duration="{(END if ONLY else VOICE_END + .3):.3f}" data-media-start="{(a_ if ONLY else 0):.3f}" data-track-index="20" data-volume="1"></audio>
+''' + "\n".join(f'      <audio id="sfx{q}" class="clip" src="{asset_url("sfx/" + f)}" data-start="{a:.3f}" data-duration="{d}" data-track-index="21" data-volume="{v}" data-fade-out="0.05"></audio>' for q, (a, f, v, d) in enumerate(sfx)) + '''
     </div>
     <script>
       window.__timelines = window.__timelines || {};
@@ -650,8 +748,12 @@ root = f'''<!doctype html>
   </body>
 </html>
 '''
-(P / "index.html").write_text(TH.apply(root), encoding="utf8")
-print(f"{len(SHOTS)} shots, {len(hosts)} sections, {len(sfx)} sfx, length {END:.1f}s")
-for s in SHOTS: print(f'{s["t"]:7.2f} {s["e"] - s["t"]:5.2f}  {s["kind"]:7} {s["at"]}')
-json.dump([{"k": k, "t": round(s["t"], 2), "e": round(s["e"], 2), "kind": s["kind"], "at": s["at"]} for k, s in enumerate(SHOTS)],
-          open(V / "shot_times.json", "w", encoding="utf8"), indent=1)
+for path, doc in documents:
+    atomic_write(V, path, doc)
+atomic_write(V, P / "index.html", TH.apply(root))
+offset = a_ if ONLY else 0
+print(f"{len(rendered_shots)} shots, {len(hosts)} sections, {len(sfx)} sfx, length {END:.1f}s")
+for _, s in rendered_shots: print(f'{s["t"] - offset:7.2f} {s["e"] - s["t"]:5.2f}  {s["kind"]:7} {s["at"]}')
+atomic_write(V, "shot_times.json", json.dumps([
+    {"k": k, "t": round(s["t"] - offset, 3), "e": round(s["e"] - offset, 3), "kind": s["kind"], "at": s["at"]}
+    for k, s in rendered_shots], indent=1))

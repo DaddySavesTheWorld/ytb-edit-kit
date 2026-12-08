@@ -1,6 +1,8 @@
 # secrets
 .env
 tools/.env
+.env.*
+!.env.example
 # your downloads and media stay local
 research/*
 !research/.gitkeep
@@ -11,3 +13,10 @@ __pycache__/
 sfx/*
 !sfx/README.md
 videos/
+# personal profiles, design settings and imported brand context
+brand/*
+!brand/README.md
+# local dependency installs and Python environments
+node_modules/
+.venv/
+venv/
