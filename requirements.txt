@@ -1,3 +1,5 @@
-faster-whisper
-numpy
-Pillow
+# Direct requirements for Python 3.11+. Install requirements.lock for hashed,
+# reproducible transitive dependencies; regenerate it after reviewing changes.
+faster-whisper==1.2.1
+numpy==2.2.6
+Pillow==13.0.0

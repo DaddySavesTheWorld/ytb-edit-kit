@@ -1,71 +1,132 @@
-# Make captions from words.json (transcribe.py) or words_tight.json (tighten.py).
-# Writes an .srt (works everywhere) and a styled .ass (your colours and font from brand/design.json,
-# key words in your accent colour). Import either into CapCut, Premiere, DaVinci, or burn the .ass in with ffmpeg:
-#   ffmpeg -i video.mp4 -vf "ass=captions.ass" -c:a copy out.mp4
-# usage: python tools/captions.py words_tight.json captions [--max 32] [--key 12.40 --key 30.05]
-#   captions   -> output name (captions.srt + captions.ass)
-#   --max N    -> max characters per line (default 32; ~32 for 9:16 reels, ~44 for 16:9)
-#   --key T    -> start time (seconds) of a word to show in the accent colour; repeat for more words
-#   --size WxH -> video size for the .ass (default 1920x1080; use 1080x1920 for reels)
-import json, os, sys
+"""Create SRT/ASS captions from word timings, using validated brand settings."""
+import argparse
+import html
+import json
+from pathlib import Path
+import re
 
-args = sys.argv[1:]
-if len(args) < 2: sys.exit(__doc__ or 'usage: python tools/captions.py words.json out_name [--max 32] [--key T ...] [--size WxH]')
-words_f, out = args[0], args[1]
-def opt(name, default):
-    return args[args.index(name) + 1] if name in args else default
-MAXC = int(opt('--max', 32))
-W, H = map(int, opt('--size', '1920x1080').lower().split('x'))
-KEYS = {f'{float(args[i + 1]):.2f}' for i, a in enumerate(args) if a == '--key'}
+from media_safety import check_output, finite_number, load_words, local_file, write_text
+from edit_kit.safety import safe_path
+from edit_kit.theme import validate_color, validate_font_name
 
-root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-design_f = os.path.join(root, 'brand', 'design.json')
-d = json.load(open(design_f, encoding='utf8')) if os.path.exists(design_f) else {}
-if not d: print('No brand/design.json yet: using plain white captions. Run the design-system skill to set your own.')
-text_c, accent_c = d.get('text', '#FFFFFF'), d.get('accent', '#FFFFFF')
-font = d.get('font_body', 'Arial'); size = int(d.get('caption_size', 56))
-pos_top = d.get('caption_position', 'bottom') == 'top'
 
-ws = [w for s in json.load(open(words_f, encoding='utf8')) for w in s['words']]
-groups, cur = [], []
-for i, w in enumerate(ws):
-    gap = w['s'] - cur[-1]['e'] if cur else 0
-    if cur and (len(' '.join(x['w'] for x in cur + [w])) > MAXC or gap >= 0.35):
-        groups.append(cur); cur = []
-    cur.append(w)
-    if w['w'][-1] in '.?!':
-        groups.append(cur); cur = []
-if cur: groups.append(cur)
+def plain_text(value):
+    if any(ord(c) < 32 and c not in "\t\r\n" for c in value):
+        raise ValueError("Caption text contains a control character")
+    return " ".join(value.split())
 
-def ts(t, sep):
-    h, m, s = int(t // 3600), int(t % 3600 // 60), t % 60
-    return f'{h:02d}:{m:02d}:{s:06.3f}'.replace('.', sep) if sep == ',' else f'{h}:{m:02d}:{s:05.2f}'
-def ass_col(hexc):
-    h = hexc.lstrip('#'); return f'&H00{h[4:6]}{h[2:4]}{h[0:2]}'.upper()
 
-srt, ev = [], []
-for gi, g in enumerate(groups):
-    start = max(0.0, g[0]['s'] - 0.05)
-    nxt = groups[gi + 1][0]['s'] - 0.05 if gi + 1 < len(groups) else g[-1]['e'] + 0.6
-    end = min(nxt, g[-1]['e'] + 0.6)
-    line = ' '.join(w['w'] for w in g)
-    srt.append(f'{gi + 1}\n{ts(start, ",")} --> {ts(end, ",")}\n{line}\n')
-    styled = ' '.join(('{\\c' + ass_col(accent_c) + '&}' + w['w'] + '{\\c' + ass_col(text_c) + '&}')
-                      if f"{w['s']:.2f}" in KEYS else w['w'] for w in g)
-    ev.append(f'Dialogue: 0,{ts(start, ".")},{ts(end, ".")},Cap,,0,0,0,,{styled}')
+def ass_text(value):
+    text = plain_text(value)
+    # ASS has control sequences in ordinary text and no portable literal brace
+    # escaping across subtitle players. Fail closed rather than changing words.
+    if re.search(r"[{}]|\\[Nnh]", text):
+        raise ValueError("Caption text contains ASS control syntax; use --format srt for literal text")
+    return text
 
-open(out + '.srt', 'w', encoding='utf8').write('\n'.join(srt))
-margin = int(H * 0.3) if not pos_top else int(H * 0.12)   # keep clear of the progress bar
-open(out + '.ass', 'w', encoding='utf8').write(f'''[Script Info]
+
+def timestamp(seconds, srt):
+    scale = 1000 if srt else 100
+    total = round(seconds * scale)
+    hours, rest = divmod(total, 3600 * scale)
+    minutes, rest = divmod(rest, 60 * scale)
+    secs, fraction = divmod(rest, scale)
+    return (f"{hours:02d}:{minutes:02d}:{secs:02d},{fraction:03d}" if srt else
+            f"{hours}:{minutes:02d}:{secs:02d}.{fraction:02d}")
+
+
+def ass_color(value):
+    color = validate_color(value).lstrip("#")
+    if len(color) == 3:
+        color = "".join(c * 2 for c in color)
+    return f"&H00{color[4:6]}{color[2:4]}{color[0:2]}".upper()
+
+
+def caption_settings(design):
+    if not isinstance(design, dict):
+        raise ValueError("Brand settings must be a JSON object")
+    font = validate_font_name(design.get("font_body", "Arial"))
+    size = design.get("caption_size", 56)
+    if isinstance(size, bool) or not isinstance(size, int) or not 8 <= size <= 512:
+        raise ValueError("caption_size must be an integer between 8 and 512")
+    position = design.get("caption_position", "bottom")
+    if position not in {"top", "bottom"}:
+        raise ValueError("caption_position must be top or bottom")
+    return font, size, position, ass_color(design.get("text", "#FFFFFF")), ass_color(design.get("accent", "#FFFFFF"))
+
+
+def render_captions(words, design, max_chars=32, width=1920, height=1080, keys=(), formats=("srt", "ass")):
+    font, size, position, text_color, accent_color = caption_settings(design)
+    keys = {f"{finite_number(t, 'Key time'):.2f}" for t in keys}
+    groups, current = [], []
+    for word in words:
+        word = dict(word, w=plain_text(word["w"]))
+        gap = word["s"] - current[-1]["e"] if current else 0
+        if current and (len(" ".join(w["w"] for w in current + [word])) > max_chars or gap >= .35):
+            groups.append(current)
+            current = []
+        current.append(word)
+        if word["w"].endswith((".", "?", "!")):
+            groups.append(current)
+            current = []
+    if current:
+        groups.append(current)
+    srt, events = [], []
+    for index, group in enumerate(groups):
+        start = max(0.0, group[0]["s"] - .05)
+        next_start = groups[index + 1][0]["s"] - .05 if index + 1 < len(groups) else group[-1]["e"] + .6
+        end = max(start + .01, min(next_start, group[-1]["e"] + .6))
+        line = html.escape(" ".join(w["w"] for w in group), quote=False)
+        srt.append(f"{index + 1}\n{timestamp(start, True)} --> {timestamp(end, True)}\n{line}\n")
+        if "ass" in formats:
+            styled = " ".join(("{\\c" + accent_color + "&}" + ass_text(w["w"]) + "{\\c" + text_color + "&}")
+                              if f"{w['s']:.2f}" in keys else ass_text(w["w"]) for w in group)
+            events.append(f"Dialogue: 0,{timestamp(start, False)},{timestamp(end, False)},Cap,,0,0,0,,{styled}")
+    margin = int(height * (.12 if position == "top" else .3))
+    ass = f"""[Script Info]
 ScriptType: v4.00+
-PlayResX: {W}
-PlayResY: {H}
+PlayResX: {width}
+PlayResY: {height}
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Cap,{font},{size},{ass_col(text_c)},{ass_col(accent_c)},&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,0,{8 if pos_top else 2},60,60,{margin},1
+Style: Cap,{font},{size},{text_color},{accent_color},&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,0,{8 if position == 'top' else 2},60,60,{margin},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-''' + '\n'.join(ev) + '\n')
-print(f'{len(groups)} caption lines -> {out}.srt + {out}.ass')
+""" + "\n".join(events) + "\n"
+    return {"srt": "\n".join(srt), "ass": ass}, len(groups)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("words")
+    parser.add_argument("output", help="Output prefix, without .srt/.ass")
+    parser.add_argument("--max", dest="max_chars", type=int, default=32)
+    parser.add_argument("--key", type=float, action="append", default=[])
+    parser.add_argument("--size", default="1920x1080")
+    parser.add_argument("--format", choices=["both", "srt", "ass"], default="both")
+    parser.add_argument("--overwrite", action="store_true")
+    args = parser.parse_args(argv)
+    if not 1 <= args.max_chars <= 1000:
+        raise ValueError("--max must be between 1 and 1000")
+    if not re.fullmatch(r"[0-9]{1,5}x[0-9]{1,5}", args.size.lower()):
+        raise ValueError("--size must be WIDTHxHEIGHT")
+    width, height = map(int, args.size.lower().split("x"))
+    if not (1 <= width <= 16384 and 1 <= height <= 16384):
+        raise ValueError("Caption dimensions must be between 1 and 16384")
+    formats = ("srt", "ass") if args.format == "both" else (args.format,)
+    outputs = {ext: check_output(args.output + "." + ext, args.overwrite) for ext in formats}
+    if local_file(args.words) in outputs.values():
+        raise ValueError("Caption outputs must not replace their transcript input")
+    words = [w for segment in load_words(args.words) for w in segment["words"]]
+    design_file = safe_path(Path(__file__).resolve().parent.parent, "brand", "design.json")
+    design = json.loads(design_file.read_text(encoding="utf8")) if design_file.exists() else {}
+    result, count = render_captions(words, design, args.max_chars, width, height, args.key, formats)
+    for ext, path in outputs.items():
+        write_text(path, result[ext], args.overwrite)
+    print(f"{count} caption lines -> " + " + ".join(str(p) for p in outputs.values()))
+
+
+if __name__ == "__main__":
+    main()

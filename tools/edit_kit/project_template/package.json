@@ -2,10 +2,22 @@
   "name": "project",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "gsap": "3.15.0",
+    "hyperframes": "0.8.226"
+  },
+  "overrides": {
+    "hyperframes@0.8.226": {
+      "undici": "7.30.1"
+    }
+  },
   "scripts": {
-    "dev": "npx --yes hyperframes@0.8.226 preview",
-    "check": "npx --yes hyperframes@0.8.226 check",
-    "render": "npx --yes hyperframes@0.8.226 render",
-    "publish": "npx --yes hyperframes@0.8.226 publish"
+    "dev": "node ./node_modules/hyperframes/bin/hyperframes.mjs preview",
+    "check": "node ./node_modules/hyperframes/bin/hyperframes.mjs check",
+    "render": "node ./node_modules/hyperframes/bin/hyperframes.mjs render",
+    "publish": "node ./node_modules/hyperframes/bin/hyperframes.mjs publish"
   }
 }

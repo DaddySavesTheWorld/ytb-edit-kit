@@ -1,5 +1,6 @@
 # Edit kit: extra shot kinds. Each kind: f(s, t, e, d, I, W, P, R, fx, t0) -> (html, [js]).
 import html as H, random
+from safety import asset_url, number, safe_style
 import sys as _sys
 _S = _sys.modules["shots"]   # the video's shots module (set by cream_build.py)
 SKILLS, KEEP, LOADS = getattr(_S, "SKILLS", []), getattr(_S, "KEEP", []), getattr(_S, "LOADS", [])
@@ -114,7 +115,7 @@ ICONS = {"terminal": "M3 5h18v14H3z M7 9l3 3-3 3 M12 15h5", "folder": "M3 6h6l2 
 def icon(n, size, col="#1F1E1D"):
     return f'<svg viewBox="0 0 24 24" width="{size}" height="{size}" fill="none" stroke="{col}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="{ICONS[n]}"/></svg>'
 def vid(i, src, t0, start, dur, mstart=0.0, extra=""):
-    return f'<video id="{i}" class="clip" src="assets/{src}" muted playsinline data-start="{start - t0:.3f}" data-duration="{dur:.3f}" data-media-start="{mstart:.2f}" data-track-index="2"{extra}></video>'
+    return f'<video id="{i}" class="clip" src="{asset_url(src)}" muted playsinline data-start="{start - t0:.3f}" data-duration="{dur:.3f}" data-media-start="{mstart:.2f}" data-track-index="2"{extra}></video>'
 def win(I, idn, x, y, w, h, label, inner):
     return f'<div class="win" id="{I(idn)}" style="left:{x}px;top:{y}px;width:{w}px;height:{h}px"><div class="bar"><i></i><i></i><i></i><span class="lb">{H.escape(label)}</span></div><div class="wbody">{inner}</div></div>'
 def rise(sel, at, P, y=50, dur=.35):
@@ -122,7 +123,7 @@ def rise(sel, at, P, y=50, dur=.35):
 def chip(I, idn, txt, col, at, P, extra=""):
     # never put text this low (the player bar covers it): chips stay at top <= 760
     extra = re.sub(r"top:(\d+)px", lambda m: f"top:{min(int(m.group(1)), 760)}px", extra)
-    return (f'<div class="chip2 {col}" id="{I(idn)}" style="position:absolute;{extra}"><i></i>{H.escape(txt)}</div>',
+    return (f'<div class="chip2 {H.escape(col)}" id="{I(idn)}" style="position:absolute;{safe_style(extra)}"><i></i>{H.escape(txt)}</div>',
             f'gsap.set("#{I(idn)}",{{opacity:0}});tl.fromTo("#{I(idn)}",{{opacity:0,y:24,scale:.9}},{{opacity:1,y:0,scale:1,duration:.3,ease:"back.out(1.7)"}},{P(at)});')
 
 def k_pile(s, t, e, d, I, W, P, R, fx, t0):
@@ -135,7 +136,7 @@ def k_pile(s, t, e, d, I, W, P, R, fx, t0):
     return h, js
 
 def k_chapter(s, t, e, d, I, W, P, R, fx, t0):
-    h = f'<div class="tcard"><div class="no" id="{I("a")}">{s["no"]} / 03</div><div class="nm" id="{I("b")}">{H.escape(s["name"])}</div><div class="sb" id="{I("c")}">{H.escape(s["sub"])}</div></div>'
+    h = f'<div class="tcard"><div class="no" id="{I("a")}">{H.escape(str(s["no"]))} / 03</div><div class="nm" id="{I("b")}">{H.escape(s["name"])}</div><div class="sb" id="{I("c")}">{H.escape(s["sub"])}</div></div>'
     js = [f'tl.fromTo(["#{I("a")}","#{I("b")}","#{I("c")}"],{{opacity:0,y:40}},{{opacity:1,y:0,duration:.4,ease:"expo.out",stagger:.12}},{P(t)});',
           f'tl.fromTo("#{I("b")}",{{scale:1}},{{scale:1.05,duration:{d:.2f},ease:"none"}},{P(t)});']
     return h, js
@@ -226,8 +227,8 @@ def k_meter(s, t, e, d, I, W, P, R, fx, t0):
 def k_strike(s, t, e, d, I, W, P, R, fx, t0):
     """the old idea gets crossed out in red, the new one rises in gold"""
     old, new = s["old"], s["new"]; sc, nc = W(s["strike_at"], t + .9), W(s["new_at"], t + 2.4)
-    h = (f'<div class="bigw" id="{I("a")}" style="top:330px;font-size:{s.get("size_old", 130)}px"><span class="ln2">{H.escape(old)}<i class="strk" id="{I("s")}"></i></span></div>'
-         f'<div class="bigw" id="{I("b")}" style="top:560px;font-size:{s.get("size_new", 150)}px"><span class="goldg">{H.escape(new)}</span></div>')
+    h = (f'<div class="bigw" id="{I("a")}" style="top:330px;font-size:{number(s.get("size_old", 130))}px"><span class="ln2">{H.escape(old)}<i class="strk" id="{I("s")}"></i></span></div>'
+         f'<div class="bigw" id="{I("b")}" style="top:560px;font-size:{number(s.get("size_new", 150))}px"><span class="goldg">{H.escape(new)}</span></div>')
     js = [f'tl.fromTo("#{I("a")}",{{opacity:0,y:40}},{{opacity:1,y:0,duration:.35,ease:"expo.out"}},{P(t)});gsap.set("#{I("s")}",{{scaleX:0}});tl.to("#{I("s")}",{{scaleX:1,duration:.35,ease:"power2.inOut"}},{P(sc)});tl.to("#{I("a")}",{{opacity:.35,duration:.3}},{P(sc + .35)});',
           f'gsap.set("#{I("b")}",{{opacity:0}});tl.fromTo("#{I("b")}",{{opacity:0,y:60}},{{opacity:1,y:0,duration:.45,ease:"expo.out"}},{P(nc)});']
     fx(sc, "pop"); fx(nc, "impact_boom")
@@ -260,7 +261,7 @@ def k_ytwall(s, t, e, d, I, W, P, R, fx, t0):
         x, y = 30 + (q % 4) * 470, 40 + (q // 4) * 360
         tt = H.escape(title)   # no highlights on the titles
         vw = f"{views / 1e6:.1f}M" if views >= 1e6 else f"{views // 1000}K"
-        h += f'<div class="ytc" id="{I(f"v{q}")}" style="left:{x}px;top:{y}px"><div class="th"><img src="assets/yt/{vid_}.jpg" alt="" /></div><div class="tt">{tt}</div><div class="mt">{H.escape(ch)} · {vw} views</div></div>'
+        h += f'<div class="ytc" id="{I(f"v{q}")}" style="left:{x}px;top:{y}px"><div class="th"><img src="{asset_url("yt/" + vid_ + ".jpg")}" alt="" /></div><div class="tt">{tt}</div><div class="mt">{H.escape(ch)} · {vw} views</div></div>'
     h = f'<div id="{I("feed")}" style="position:absolute;inset:0">{h}</div>'
     rows = (len(vids) + 3) // 4
     js = [f'gsap.set("#{I("")} .ytc",{{opacity:0}});tl.fromTo("#{I("")} .ytc",{{opacity:0,y:60,scale:.9}},{{opacity:1,y:0,scale:1,duration:.3,ease:"back.out(1.5)",stagger:{min(.07, (d - .6) / len(vids)):.3f}}},{P(t)});',
@@ -513,7 +514,7 @@ def k_path(s, t, e, d, I, W, P, R, fx, t0):
         for q in range(N):
             at = t + .4 + q * span; ty = ys_[q] + (-300 if ys_[q] < 560 else 120)
             if q < len(stills):
-                h += f'<div class="pthumb" id="{I(f"p{q}")}" style="left:{xs_[q]:.0f}px;top:{ty:.0f}px"><img src="assets/{stills[q]}" alt="" /></div>'
+                h += f'<div class="pthumb" id="{I(f"p{q}")}" style="left:{xs_[q]:.0f}px;top:{ty:.0f}px"><img src="{asset_url(stills[q])}" alt="" /></div>'
                 js.append(f'tl.fromTo("#{I(f"p{q}")}",{{opacity:0,y:20,rotation:-4}},{{opacity:1,y:0,rotation:{(-3 if q % 2 else 3)},duration:.35,ease:"back.out(1.8)"}},{P(at)});')
             js.append(f'tl.to("#{I(f"g{q}")}",{{opacity:1,duration:.15}},{P(at)});tl.fromTo("#{I(f"n{q}")}",{{scale:1.5}},{{scale:1,duration:.3}},{P(at)});')
             if blur_last and q == N - 1: js.append(f'tl.to("#{I(f"l{q}")}",{{filter:"blur(0px)",duration:.3}},{P(at)});')
@@ -535,7 +536,7 @@ def k_cards(s, t, e, d, I, W, P, R, fx, t0):
         sub = f'<div class="cs{" m" if "m" in (st or "") else ""}">{H.escape(sb)}</div>' if sb else ""
         stamp = f'<svg class="stamp" id="{cid}x" viewBox="0 0 64 64"><g fill="none" stroke="#E5484D" stroke-width="6" stroke-linecap="round">{_LINE_ICONS["x"]}</g></svg>' if st and "x" in st else ""
         badge = f'<div class="badge" id="{cid}b">&#10003;</div>' if st and "g" in st else ""
-        ic_h = f'<img id="{cid}i" src="assets/{ic[4:]}" alt="" style="width:{74 if sm else 96}px;height:{74 if sm else 96}px;object-fit:contain" />' if ic.startswith("img:") else _line_icon(ic, cid + "i", 74 if sm else 96)
+        ic_h = f'<img id="{cid}i" src="{asset_url(ic[4:])}" alt="" style="width:{74 if sm else 96}px;height:{74 if sm else 96}px;object-fit:contain" />' if ic.startswith("img:") else _line_icon(ic, cid + "i", 74 if sm else 96)
         h += f'<div class="pc2{" sm" if sm else ""}" id="{cid}" style="transform:rotate({rot}deg)">{ic_h}<div class="ct">{H.escape(tt)}</div>{sub}{stamp}{badge}</div>'
         js.append(f'tl.fromTo("#{cid}",{{y:40,opacity:0}},{{y:0,opacity:1,duration:.35,ease:"back.out(1.6)"}},{P(at)});')
         if not ic.startswith("img:"): _draw_on(js, P, "#" + cid + "i", at + .05, .5)
@@ -568,7 +569,7 @@ def k_receipt(s, t, e, d, I, W, P, R, fx, t0):
     return h, js
 
 def _logo_inner(lg, fallback):
-    return f'<img src="assets/{lg}" alt="" />' if lg else H.escape(fallback)
+    return f'<img src="{asset_url(lg)}" alt="" />' if lg else H.escape(fallback)
 
 def k_workflow(s, t, e, d, I, W, P, R, fx, t0):
     ln, limg = s.get("left", ("Tool A", None)); rn, rimg = s.get("right", ("Tool B", None))
@@ -668,7 +669,7 @@ def k_compare(s, t, e, d, I, W, P, R, fx, t0):
     h = ""; js = []
     for sd, x, nm, lg, rows in cols:
         hl = s.get("hl") == sd
-        img_h = f'<img src="assets/{lg}" alt="" />' if lg else ""
+        img_h = f'<img src="{asset_url(lg)}" alt="" />' if lg else ""
         h += f'<div class="cmp" id="{I("c" + sd)}" style="left:{x}px{";box-shadow:0 0 0 6px #F2C200, 0 30px 80px rgba(242,194,0,.25)" if hl else ""}"><div class="ch">{img_h}{H.escape(nm)}</div>'
         for q, (wd, txt) in enumerate(rows):
             h += f'<div class="cr" id="{I(f"r{sd}{q}")}"><span>&#10003;</span>{H.escape(txt)}</div>'
